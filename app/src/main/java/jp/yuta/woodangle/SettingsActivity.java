@@ -18,7 +18,7 @@ import android.widget.Toast;
 
 import java.util.Locale;
 
-/** 設定画面：通信（PLCのIP・ポート・デバイス）と判別の条件 */
+/** 設定画面：通信（SLMPモニタと同じ項目）と判別の条件 */
 public class SettingsActivity extends Activity {
 
     private static final int COLOR_NOTE = 0xFF757575;
@@ -27,10 +27,12 @@ public class SettingsActivity extends Activity {
     private static final int DEC = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED;
 
     private Prefs prefs;
-    private EditText plcIp, port, reqDev, resDev, average, waitMs, minConf, minArea, minContrast, offset, flatMin;
+    private EditText plcIp, plcPort, pollMs, wifiSsid, wifiPass, pwField, reqDev, resDev, average, waitMs, minConf, minArea, minContrast, offset, flatMin;
     private EditText roiL, roiT, roiR, roiB;
     private RadioGroup mode, polarity, shape;
-    private CheckBox autoStart;
+    private CheckBox autoStart, usePw, savePw;
+    private RadioButton protoUdp, protoTcp, codeBin, codeAscii;
+    private TextView subnetWarn;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -42,25 +44,102 @@ public class SettingsActivity extends Activity {
         f.setOrientation(LinearLayout.VERTICAL);
         f.setPadding(dp(16), dp(8), dp(16), dp(16));
 
-        section(f, "通信（シンプルCPU通信）");
-        TextView phone = new TextView(this);
-        phone.setText("このスマホのIP: " + NetUtil.phoneIps()
-                + "\nPLCのシンプルCPU通信設定で、交信先IPにこのアドレスを入れてください。");
-        phone.setTextSize(13);
-        f.addView(phone);
+        // ---- 通信：SLMPモニタと同じ項目 ----
+        section(f, "PLC");
         plcIp = field(f, "PLCのIPアドレス", "例: 192.168.3.39", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI,
-                "入力すると、このIPからの接続だけ受け付けます。空欄なら制限しません。");
+                "PLC（内蔵Ethernet）のIPアドレス。スマホからこのIPへ読み書きしに行きます。");
         plcIp.setText(prefs.plcIp());
-        port = field(f, "待受ポート番号", "例: 5000", NUM, "シンプルCPU通信設定の交信先ポート番号と同じにします（1024〜65535）。");
-        port.setText(String.valueOf(prefs.port()));
-        reqDev = field(f, "要求デバイス（PLC → スマホ）", "例: D0", TEXT,
-                "PLCが撮影要求番号（1〜32767）を書込むワードデバイス。番号が変わるたびに1回判別します。");
+        subnetWarn = new TextView(this);
+        subnetWarn.setTextSize(12);
+        subnetWarn.setTextColor(0xFFE65100);
+        f.addView(subnetWarn);
+        plcIp.setOnFocusChangeListener((v, has) -> {
+            if (!has) checkSubnet();
+        });
+
+        section(f, "PLCとの通信（SLMP）");
+        plcPort = field(f, "PLCのSLMPポート番号", "例: 5010", NUM,
+                "GX Works3「Ethernetポート → 基本設定 → 相手機器接続構成設定」で追加したSLMP接続機器のポート番号。");
+        plcPort.setText(String.valueOf(prefs.plcPort()));
+        RadioGroup pg = new RadioGroup(this);
+        pg.setOrientation(LinearLayout.HORIZONTAL);
+        protoUdp = new RadioButton(this);
+        protoUdp.setId(android.view.View.generateViewId());
+        protoUdp.setText("UDP（おすすめ）");
+        protoTcp = new RadioButton(this);
+        protoTcp.setId(android.view.View.generateViewId());
+        protoTcp.setText("TCP");
+        pg.addView(protoUdp);
+        pg.addView(protoTcp);
+        f.addView(pg);
+        (prefs.plcUdp() ? protoUdp : protoTcp).setChecked(true);
+        note(f, "交信データコード（GX Works3「自ノード設定」と同じにする）");
+        RadioGroup cg = new RadioGroup(this);
+        cg.setOrientation(LinearLayout.HORIZONTAL);
+        codeBin = new RadioButton(this);
+        codeBin.setId(android.view.View.generateViewId());
+        codeBin.setText("バイナリ");
+        codeAscii = new RadioButton(this);
+        codeAscii.setId(android.view.View.generateViewId());
+        codeAscii.setText("ASCII");
+        cg.addView(codeBin);
+        cg.addView(codeAscii);
+        f.addView(cg);
+        (prefs.plcAscii() ? codeAscii : codeBin).setChecked(true);
+        pollMs = field(f, "読出し周期（ms）", "例: 100", NUM,
+                "この間隔で、PLCの要求デバイスを読みます（50〜5000）。短いほど要求に早く気づきます。応答がなければ0.3秒で送り直します。");
+        pollMs.setText(String.valueOf(prefs.pollMs()));
+        TextView phone = new TextView(this);
+        phone.setText("このスマホのIP: " + NetUtil.phoneIps());
+        phone.setTextSize(13);
+        phone.setPadding(0, dp(4), 0, dp(4));
+        f.addView(phone);
+
+        section(f, "リモートパスワード");
+        usePw = new CheckBox(this);
+        usePw.setText("リモートパスワードを使う");
+        usePw.setChecked(prefs.usePassword());
+        f.addView(usePw);
+        note(f, "GX Works3の「リモートパスワード」で、SLMP接続機器の接続に設定したパスワードです。"
+                + "通信開始のたびに入力します。間違えた場合は、PLCがロックアウトしないよう、それ以上は送りません。");
+        savePw = new CheckBox(this);
+        savePw.setText("このスマホに保存する（毎回の入力を省く。スマホを持った人は誰でも通信できます）");
+        savePw.setChecked(!prefs.savedPassword().isEmpty());
+        f.addView(savePw);
+        pwField = new EditText(this);
+        pwField.setSingleLine(true);
+        pwField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pwField.setHint(prefs.savedPassword().isEmpty() ? "保存するパスワード" : "保存済み（変えるときだけ入力）");
+        f.addView(pwField);
+        Runnable vis = () -> {
+            savePw.setEnabled(usePw.isChecked());
+            pwField.setVisibility(usePw.isChecked() && savePw.isChecked() ? android.view.View.VISIBLE : android.view.View.GONE);
+        };
+        usePw.setOnCheckedChangeListener((x, c) -> vis.run());
+        savePw.setOnCheckedChangeListener((x, c) -> vis.run());
+        vis.run();
+
+        section(f, "Wi-Fi");
+        wifiSsid = field(f, "つなぐWi-Fiの名前（SSID）", "例: TL-WR902AC", InputType.TYPE_CLASS_TEXT,
+                "通信開始のとき、PLCと同じネットワークにつながっていなければ、このWi-Fiへの接続をスマホが確認してきます（Android 10以上）。"
+                        + "アプリ専用の接続なので、インターネットがなくても切られにくくなります。空欄なら今のWi-Fiをそのまま使います。");
+        wifiSsid.setText(prefs.wifiSsid());
+        wifiPass = field(f, "Wi-Fiのパスワード", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                "このスマホの中だけに保存します。パスワードのないWi-Fiなら空欄。");
+        wifiPass.setText(prefs.wifiPass());
+
+        section(f, "PLCとの受け渡し（PLCのデバイス）");
+        reqDev = field(f, "要求デバイス（スマホが読む）", "例: D2000", TEXT,
+                "PLCのラダーが撮影要求番号（1〜32767）を書くワードデバイス。番号が変わるたびに1回判別します。");
         reqDev.setText(prefs.requestDevice());
-        resDev = field(f, "結果デバイスの先頭（スマホ → PLC）", "例: D100", TEXT,
-                "ここから9ワード：完了番号・結果・向き・形・平ら面ビット・角度(0.1°)・信頼度・ハートビート・処理時間。");
+        resDev = field(f, "結果デバイスの先頭（スマホが書込む）", "例: D2100", TEXT,
+                "PLCのこのデバイスから9ワードへ書込みます：完了番号・結果・向き・形・平ら面ビット・角度(0.1°)・信頼度・ハートビート・処理時間。"
+                        + "ラダーや他の機器で使っていない番号にしてください。");
         resDev.setText(prefs.resultDevice());
+
+        section(f, "起動");
         autoStart = new CheckBox(this);
-        autoStart.setText("アプリ起動時に自動で待受を開始");
+        autoStart.setText("アプリ起動時に自動で通信を開始");
         autoStart.setChecked(prefs.autoStart());
         f.addView(autoStart);
 
@@ -117,21 +196,36 @@ public class SettingsActivity extends Activity {
         ScrollView sv = new ScrollView(this);
         sv.addView(f);
         setContentView(sv);
+        checkSubnet();
+    }
+
+    private void checkSubnet() {
+        String ip = plcIp.getText().toString().trim();
+        if (NetUtil.isIpv4(ip) && !NetUtil.sameSubnet24(ip)) {
+            subnetWarn.setText("※ スマホと別のネットワークのようです。Wi-FiのIP（上3桁）をPLCと合わせてください。");
+        } else {
+            subnetWarn.setText("");
+        }
     }
 
     private void save() {
         String ip = plcIp.getText().toString().trim();
-        if (!ip.isEmpty() && !NetUtil.isIpv4(ip)) {
-            err(plcIp, "IPアドレスの形式が正しくありません（例: 192.168.3.39）");
+        if (!NetUtil.isIpv4(ip)) {
+            err(plcIp, ip.isEmpty() ? "PLCのIPアドレスを入れてください（例: 192.168.3.39）" : "IPアドレスの形式が正しくありません（例: 192.168.3.39）");
             return;
         }
-        Integer p = intIn(port, 1024, 65535);
-        if (p == null) return;
+        Integer p = intIn(plcPort, 1, 65535), pm = intIn(pollMs, 50, 5000);
+        if (p == null || pm == null) return;
         String req = wordDevice(reqDev);
         if (req == null) return;
         String res = wordDevice(resDev);
         if (res == null) return;
         Device rq = Device.parse(req), rs = Device.parse(res);
+        String why = rs.writeBlockedReason();
+        if (why != null) {
+            err(resDev, why);
+            return;
+        }
         if (rq.code == rs.code && rq.number >= rs.number && rq.number < rs.number + Judge.WORDS) {
             err(reqDev, "結果デバイスの9ワードと重なっています");
             return;
@@ -154,8 +248,29 @@ public class SettingsActivity extends Activity {
             err(offset, "-90〜90で入力してください");
             return;
         }
+        String newPw = pwField.getText().toString();
+        String savedPw = prefs.savedPassword();
+        if (usePw.isChecked() && savePw.isChecked()) {
+            if (newPw.isEmpty() && savedPw.isEmpty()) {
+                err(pwField, "保存するパスワードを入力してください");
+                return;
+            }
+            if (!newPw.isEmpty() && (newPw.length() < 4 || newPw.length() > 32 || !newPw.matches("[\\x21-\\x7E]+"))) {
+                err(pwField, "半角英数字・記号で入力してください");
+                return;
+            }
+            if (!newPw.isEmpty()) savedPw = newPw;
+        } else {
+            savedPw = "";
+        }
+        boolean pwChanged = prefs.usePassword() != usePw.isChecked() || !newPw.isEmpty();
+        if (pwChanged) PlcLink.setSessionPassword(null);
         SharedPreferences.Editor e = prefs.edit();
-        e.putString("plcIp", ip).putInt("port", p).putString("reqDev", req).putString("resDev", res)
+        e.putString("plcIp", ip).putInt("plcPort", p).putInt("plcUdp", protoUdp.isChecked() ? 1 : 0)
+                .putInt("plcAscii", codeAscii.isChecked() ? 1 : 0).putInt("pollMs", pm)
+                .putInt("usePw", usePw.isChecked() ? 1 : 0).putString("pw", savedPw)
+                .putString("wifiSsid", wifiSsid.getText().toString().trim()).putString("wifiPass", wifiPass.getText().toString())
+                .putString("plcReqDev", req).putString("plcResDev", res)
                 .putBoolean("autoStart", autoStart.isChecked())
                 .putInt("detMode", MODE_VALUES[checkedIndex(mode)]).putInt("polarity", checkedIndex(polarity))
                 .putInt("shape", checkedIndex(shape)).putInt("flatMin", fm)

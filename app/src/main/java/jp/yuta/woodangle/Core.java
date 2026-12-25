@@ -2,70 +2,37 @@ package jp.yuta.woodangle;
 
 import android.os.SystemClock;
 
+import java.util.Collections;
+
 /**
- * アプリ全体で1つ：スマホ内デバイスメモリ、待受サーバ、判別の受け渡し、監視スレッド。
+ * アプリ全体で1つ：判別の受け渡しと監視スレッド。
+ * PLCとの通信は SLMPモニタと同じ PlcLink／PlcClient（スマホからPLCへSLMPで読み書きしに行く）。
  */
 final class Core {
 
-    static final DeviceMemory mem = new DeviceMemory();
+    static final DeviceMemory mem = PlcLink.mem;
     static final Judge judge = new Judge(mem);
 
-    private static SlmpServer server;
-    private static int port;
-    private static String plcIp = "";
     private static Thread poller;
+
+    static {
+        // 判別結果・ハートビートはPLCへ直接書込む
+        judge.setSink((code, no, words, quiet) -> {
+            PlcClient c = PlcLink.client();
+            if (c == null) return;
+            if (quiet) c.queueQuiet(code, no, words, null);
+            else c.queueWords(code, no, words);
+        });
+    }
 
     private Core() {
     }
 
-    static synchronized SlmpServer server() {
-        return server;
-    }
-
-    static synchronized boolean isRunning() {
-        return server != null;
-    }
-
-    /** 待受開始（呼び出し側で別スレッドから呼ぶ）。失敗時は例外 */
-    static void start(int port, String plcIp) throws Exception {
-        synchronized (Core.class) {
-            if (server != null) return;
-        }
-        SlmpServer s = new SlmpServer(mem, port, plcIp);
-        s.start();
-        synchronized (Core.class) {
-            server = s;
-            Core.port = port;
-            Core.plcIp = plcIp == null ? "" : plcIp;
-        }
+    /** 設定が変わったら：判別の設定と、PLCから読むデバイス（撮影要求）を入れ直す */
+    static void applyConfig(Judge.Config c) {
+        judge.setConfig(c);
+        PlcLink.setWatch(Collections.singletonList(new int[]{c.request.code, c.request.number, 1}));
         startPoller();
-    }
-
-    static void stop() {
-        SlmpServer s;
-        synchronized (Core.class) {
-            s = server;
-            server = null;
-        }
-        if (s != null) new Thread(s::stop, "slmp-stop").start();
-    }
-
-    /** 待受中で設定が変わっていれば、止めてから開き直す（別スレッドから呼ぶ） */
-    static void restartIfChanged(int newPort, String newIp) throws Exception {
-        SlmpServer old;
-        synchronized (Core.class) {
-            if (server == null || (port == newPort && plcIp.equals(newIp))) return;
-            old = server;
-            server = null;
-        }
-        old.stop();
-        start(newPort, newIp);
-    }
-
-    /** 直近 ms 以内にPLCから要求があれば true */
-    static boolean isFresh(long ms) {
-        SlmpServer s = server();
-        return s != null && s.lastRequestMillis != 0 && System.currentTimeMillis() - s.lastRequestMillis <= ms;
     }
 
     /** 要求の監視（10ms周期）とハートビート（1秒周期） */
@@ -76,9 +43,9 @@ final class Core {
             while (true) {
                 long now = SystemClock.elapsedRealtime();
                 try {
-                    judge.poll(now);
+                    if (PlcLink.isRunning()) judge.poll(now);
                     if (now >= nextBeat) {
-                        judge.tickHeartbeat();
+                        if (PlcLink.isRunning()) judge.tickHeartbeat();
                         nextBeat = now + 1000;
                     }
                 } catch (RuntimeException ignored) {

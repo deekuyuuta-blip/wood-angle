@@ -5,18 +5,28 @@ import android.content.SharedPreferences;
 
 /** 設定の保存 */
 final class Prefs {
+    static final String FILE = "woodangle";
+    static final int DEFAULT_POLL_MS = 100;
     private final SharedPreferences sp;
 
     Prefs(Context c) {
-        sp = c.getSharedPreferences("woodangle", Context.MODE_PRIVATE);
+        sp = c.getSharedPreferences(FILE, Context.MODE_PRIVATE);
     }
 
-    // ---- 通信 ----
+    // ---- 通信（SLMPモニタと同じ項目・同じキー。PlcLink がここを読む） ----
     String plcIp() { return sp.getString("plcIp", ""); }
-    int port() { return sp.getInt("port", 5000); }
+    int plcPort() { return sp.getInt("plcPort", 5010); }
+    boolean plcUdp() { return sp.getInt("plcUdp", 1) == 1; }
+    boolean plcAscii() { return sp.getInt("plcAscii", 0) == 1; }
+    int pollMs() { return sp.getInt("pollMs", DEFAULT_POLL_MS); }
+    boolean usePassword() { return sp.getInt("usePw", 0) == 1; }
+    String savedPassword() { return sp.getString("pw", ""); }
+    String wifiSsid() { return sp.getString("wifiSsid", ""); }
+    String wifiPass() { return sp.getString("wifiPass", ""); }
     boolean autoStart() { return sp.getBoolean("autoStart", true); }
-    String requestDevice() { return sp.getString("reqDev", "D0"); }
-    String resultDevice() { return sp.getString("resDev", "D100"); }
+    // PLCのデバイス。シンプルCPU通信版（スマホ内の D0／D100）とは意味が違うので、キーを分けている
+    String requestDevice() { return sp.getString("plcReqDev", "D2000"); }
+    String resultDevice() { return sp.getString("plcResDev", "D2100"); }
 
     // ---- 判別 ----
     int mode() { return sp.getInt("detMode", AngleAnalyzer.MODE_SLAB); }

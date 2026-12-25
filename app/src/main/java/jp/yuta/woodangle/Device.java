@@ -48,6 +48,19 @@ public final class Device {
         return null;
     }
 
+    /** ASCIIコード交信のデバイス指定（記号2文字＋番号6桁。番号は16進デバイスなら16進） */
+    public static String asciiSpec(int code, int number) {
+        for (Object[] row : TABLE) {
+            if ((Integer) row[1] == code) {
+                String sym = (String) row[0];
+                if (sym.length() == 1) sym += "*";
+                String no = (Boolean) row[3] ? String.format(Locale.ROOT, "%06X", number) : String.format(Locale.ROOT, "%06d", number);
+                return sym + no;
+            }
+        }
+        throw new IllegalArgumentException("ASCIIで扱えないデバイスコード " + code);
+    }
+
     /** デバイスコードから表示名（ログ用） */
     public static String name(int code, int number) {
         for (Object[] row : TABLE) {
@@ -56,6 +69,21 @@ public final class Device {
             }
         }
         return String.format(Locale.ROOT, "code%02X:%d", code, number);
+    }
+
+    /** スマホから書込んでよいデバイスか（X入力・Y出力・特殊リレー/レジスタは不可）。不可なら理由 */
+    public String writeBlockedReason() {
+        switch (prefix) {
+            case "X":
+                return "X（入力）には書込めません";
+            case "Y":
+                return "Y（出力）への直接書込みは安全のため禁止しています。M等を書き、ラダーでYを出してください";
+            case "SM":
+            case "SD":
+                return "特殊リレー・特殊レジスタ（SM・SD）への書込みは禁止しています";
+            default:
+                return null;
+        }
     }
 
     public static Device parse(String text) {

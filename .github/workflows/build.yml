@@ -24,8 +24,28 @@ jobs:
       - name: Logic test
         run: |
           S=app/src/main/java/jp/yuta/woodangle
-          javac -encoding UTF-8 -d logic-out $S/AngleAnalyzer.java $S/Judge.java $S/Device.java $S/DeviceMemory.java $S/SlmpServer.java ci/LogicTest.java
+          javac -encoding UTF-8 -d logic-out $S/AngleAnalyzer.java $S/Judge.java $S/Device.java $S/DeviceMemory.java ci/LogicTest.java
           java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp logic-out LogicTest
+
+      # 通信部分（SLMPモニタと同じ PlcClient）を模擬PLC相手に動かす：UDP・TCP・3Eだけ・リモートパスワード
+      - name: Client test
+        run: |
+          S=app/src/main/java/jp/yuta/woodangle
+          javac -encoding UTF-8 -nowarn -d client-out ci/clienttest/android/content/*.java ci/clienttest/android/net/*.java \
+            ci/clienttest/jp/yuta/woodangle/PlcLink.java $S/PlcClient.java $S/Link.java $S/Device.java $S/DeviceMemory.java \
+            $S/NetUtil.java $S/Judge.java $S/AngleAnalyzer.java ci/clienttest/ClientTest.java
+          run() {
+            port=$1; mode=$2; pw=$3; shift 3
+            python3 ci/fake_plc.py $port 8 r_$port.json "$@" > /dev/null &
+            sleep 1
+            java -Dstdout.encoding=UTF-8 -cp client-out ClientTest $port $mode 7 $pw
+            wait
+            python3 -c "import json,sys; d=json.load(open('r_$port.json')); print('$mode $*', d); sys.exit(0 if d['completed'] >= 8 and d['result_codes'] == [1] and d['directions'] == [1] and d['heartbeats'] >= 4 else 1)"
+          }
+          run 50111 udp ""
+          run 50112 tcp ""
+          run 50113 udp "" --3e-only
+          run 50114 udp abcd1234 --password abcd1234
 
       - name: Android SDK
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true

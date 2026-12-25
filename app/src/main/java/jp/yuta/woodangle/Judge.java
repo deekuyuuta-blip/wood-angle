@@ -5,10 +5,13 @@ import java.util.Locale;
 /**
  * PLCとの受け渡し（Android非依存・純Java）。
  *
- * PLC → スマホ（PLCが書込む）
+ * デバイスはPLCのデバイス。スマホがSLMPで要求デバイスを周期的に読み、結果をPLCへ書込む
+ * （通信部分はSLMPモニタと同じ PlcClient。スマホ内メモリには読んだ値・書いた値の写しを置く）。
+ *
+ * PLC → スマホ（スマホが読む）
  *   要求デバイス（例 D0）: 撮影要求番号。PLCが判別させたいとき 1〜32767 の新しい番号を書く。
  *                          0 にすると完了番号・結果も 0 に戻る。
- * スマホ → PLC（PLCが読出す）  結果デバイスの先頭（例 D100）から9ワード
+ * スマホ → PLC（スマホが書込む）  結果デバイスの先頭（例 D100）から9ワード
  *   +0 完了番号   判別が終わると要求番号と同じ値になる（PLCはこれが要求番号と一致したら結果を使う）
  *   +1 結果       1=判別できた  2=NG（木材なし・信頼度不足）  3=カメラ異常（時間内に画像が来ない）
  *   +2 向き       基準面（OKのとき下に来る面）の向き 1=下（OK） 2=上 3=左 4=右 0=不明
@@ -77,6 +80,17 @@ public final class Judge {
     }
 
     private final DeviceMemory mem;
+
+    /** 結果をPLCへ書込む先（quiet=ログに出さない。ハートビート用） */
+    public interface Sink {
+        void write(int code, int no, short[] words, boolean quiet);
+    }
+
+    private volatile Sink sink;
+
+    public void setSink(Sink s) {
+        sink = s;
+    }
     private Config cfg = new Config();
     private Listener listener;
 
@@ -161,7 +175,10 @@ public final class Judge {
     /** 1秒ごとに呼ぶ */
     public synchronized void tickHeartbeat() {
         heartbeat++;
-        mem.writeWords(cfg.result.code, cfg.result.number + HB, new short[]{heartbeat});
+        short[] v = {heartbeat};
+        mem.writeWords(cfg.result.code, cfg.result.number + HB, v);
+        Sink s = sink;
+        if (s != null) s.write(cfg.result.code, cfg.result.number + HB, v, true);
     }
 
     /** 画面の「テスト判別」。PLCへは書かない */
@@ -298,5 +315,7 @@ public final class Judge {
 
     private void writeBlock(short[] b) {
         mem.writeWords(cfg.result.code, cfg.result.number, b);
+        Sink s = sink;
+        if (s != null) s.write(cfg.result.code, cfg.result.number, b.clone(), false);
     }
 }

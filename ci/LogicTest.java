@@ -1,7 +1,6 @@
 import jp.yuta.woodangle.AngleAnalyzer;
 import jp.yuta.woodangle.DeviceMemory;
 import jp.yuta.woodangle.Judge;
-import jp.yuta.woodangle.SlmpServer;
 
 import java.io.DataInputStream;
 import java.io.OutputStream;
@@ -10,7 +9,7 @@ import java.util.Random;
 
 /**
  * 判別処理とPLC受け渡しの試験（Android不要）。
- *   javac -d out app/src/main/java/jp/yuta/woodangle/{AngleAnalyzer,Judge,Device,DeviceMemory,SlmpServer}.java ci/LogicTest.java
+ *   javac -d out app/src/main/java/jp/yuta/woodangle/{AngleAnalyzer,Judge,Device,DeviceMemory}.java ci/LogicTest.java
  *   java -cp out LogicTest
  */
 public class LogicTest {
@@ -143,67 +142,79 @@ public class LogicTest {
         System.exit(fails == 0 ? 0 : 1);
     }
 
+    /**
+     * PLCとの受け渡し（判別側）。通信部分（PlcClient）の代わりに、
+     * PLCのメモリ plc を用意し、要求の読出し＝plc→mem の写し、結果の書込み＝Sink→plc とする。
+     * 通信部分そのものは ci/ClientTest.java（模擬PLC相手）で試す。
+     */
     static void handshake() throws Exception {
-        DeviceMemory mem = new DeviceMemory();
-        SlmpServer srv = new SlmpServer(mem, 50123);
-        srv.start();
+        DeviceMemory mem = new DeviceMemory(), plc = new DeviceMemory();
         Judge j = new Judge(mem);
         Judge.Config c = new Judge.Config();
+        c.request = jp.yuta.woodangle.Device.parse("D2000");
+        c.result = jp.yuta.woodangle.Device.parse("D2100");
         c.waitMs = 100;
         c.average = 3;
         c.offsetDeg = 5;
         j.setConfig(c);
+        int[] writes = {0, 0};
+        j.setSink((code, no, words, quiet) -> {
+            plc.writeWords(code, no, words);
+            writes[quiet ? 1 : 0]++;
+        });
         long t0 = System.nanoTime();
-        try (Socket s = new Socket("127.0.0.1", 50123)) {
-            OutputStream out = s.getOutputStream();
-            DataInputStream in = new DataInputStream(s.getInputStream());
-            // 要求 1 を書く（PLCの書込み）
-            call(out, in, write(0, 0xA8, new short[]{1}));
-            // スマホ側：監視とカメラ画像（要求前の画像は使わないこと）
-            long now = ms(t0);
-            j.poll(now);
-            check(j.pending() == 1, "要求1を検出");
-            j.offerFrame(res(40, 90), now + 50, now + 50);      // 待ち時間内 → 使わない
-            j.offerFrame(res(30, 90), now + 120, now + 120);
-            j.offerFrame(res(32, 90), now + 150, now + 150);
-            short[] mid = toShorts(call(out, in, read(100, 0xA8, 9)), 9);
-            check(mid[0] == 0, "途中では完了番号0");
-            j.offerFrame(res(31, 90), now + 180, now + 180);
-            short[] d = toShorts(call(out, in, read(100, 0xA8, 9)), 9);
-            check(d[0] == 1 && d[1] == 1 && d[2] == 1 && d[3] == 1 && d[4] == 1 && Math.abs(d[5] - 260) <= 2 && d[6] == 90,
-                    "結果 完了" + d[0] + " 結果" + d[1] + " 向き" + d[2] + " 形" + d[3] + " ビット" + d[4] + " 角度" + d[5] + "(期待260=31-5) 信頼度" + d[6] + " 時間" + d[8]);
-            // 同じ番号のままなら再判別しない
-            j.poll(ms(t0));
-            check(j.pending() == 0, "同じ番号は再判別しない");
-            // 要求 2：画像が来ない → カメラ異常
-            call(out, in, write(0, 0xA8, new short[]{2}));
-            long n2 = ms(t0);
-            j.poll(n2);
-            j.poll(n2 + c.waitMs + c.cameraTimeoutMs + 1);
-            d = toShorts(call(out, in, read(100, 0xA8, 9)), 9);
-            check(d[0] == 2 && d[1] == 3, "画像なし→カメラ異常 完了" + d[0] + " 結果" + d[1]);
-            // 要求 0 → 完了番号も0
-            call(out, in, write(0, 0xA8, new short[]{0}));
-            j.poll(ms(t0));
-            d = toShorts(call(out, in, read(100, 0xA8, 9)), 9);
-            check(d[0] == 0 && d[1] == 0, "要求0で完了番号0");
-            // 要求 3：NG画像だけ → NG
-            call(out, in, write(0, 0xA8, new short[]{3}));
-            long n3 = ms(t0);
-            j.poll(n3);
-            AngleAnalyzer.Result ng = new AngleAnalyzer.Result();
-            ng.message = "木材が見つかりません";
-            for (int i = 0; i < 3; i++) j.offerFrame(ng, n3 + 200 + i, n3 + 200 + i);
-            d = toShorts(call(out, in, read(100, 0xA8, 9)), 9);
-            check(d[0] == 3 && d[1] == 2, "木材なし→NG 完了" + d[0] + " 結果" + d[1]);
-            // ハートビート
-            j.tickHeartbeat();
-            j.tickHeartbeat();
-            d = toShorts(call(out, in, read(100, 0xA8, 9)), 9);
-            check(d[7] == 2, "ハートビート " + d[7]);
-        } finally {
-            srv.stop();
-        }
+        // 要求 1（PLCのラダーが書く → スマホが読む）
+        plc.writeWords(0xA8, 2000, new short[]{1});
+        sync(plc, mem);
+        long now = ms(t0);
+        j.poll(now);
+        check(j.pending() == 1, "要求1を検出");
+        j.offerFrame(res(40, 90), now + 50, now + 50);      // 待ち時間内 → 使わない
+        j.offerFrame(res(30, 90), now + 120, now + 120);
+        j.offerFrame(res(32, 90), now + 150, now + 150);
+        check(plc.readWords(0xA8, 2100, 1)[0] == 0 && writes[0] == 0, "途中ではPLCへ書かない");
+        j.offerFrame(res(31, 90), now + 180, now + 180);
+        short[] d = plc.readWords(0xA8, 2100, 9);
+        check(writes[0] == 1 && d[0] == 1 && d[1] == 1 && d[2] == 1 && d[3] == 1 && d[4] == 1 && Math.abs(d[5] - 260) <= 2 && d[6] == 90,
+                "PLCの結果 完了" + d[0] + " 結果" + d[1] + " 向き" + d[2] + " 形" + d[3] + " ビット" + d[4] + " 角度" + d[5] + "(期待260=31-5) 信頼度" + d[6] + " 時間" + d[8] + "（書込" + writes[0] + "回）");
+        // 同じ番号のままなら再判別しない
+        sync(plc, mem);
+        j.poll(ms(t0));
+        check(j.pending() == 0, "同じ番号は再判別しない");
+        // 要求 2：画像が来ない → カメラ異常
+        plc.writeWords(0xA8, 2000, new short[]{2});
+        sync(plc, mem);
+        long n2 = ms(t0);
+        j.poll(n2);
+        j.poll(n2 + c.waitMs + c.cameraTimeoutMs + 1);
+        d = plc.readWords(0xA8, 2100, 9);
+        check(d[0] == 2 && d[1] == 3, "画像なし→カメラ異常 完了" + d[0] + " 結果" + d[1]);
+        // 要求 0 → 完了番号も0
+        plc.writeWords(0xA8, 2000, new short[]{0});
+        sync(plc, mem);
+        j.poll(ms(t0));
+        d = plc.readWords(0xA8, 2100, 9);
+        check(d[0] == 0 && d[1] == 0, "要求0で完了番号0");
+        // 要求 3：NG画像だけ → NG
+        plc.writeWords(0xA8, 2000, new short[]{3});
+        sync(plc, mem);
+        long n3 = ms(t0);
+        j.poll(n3);
+        AngleAnalyzer.Result ng = new AngleAnalyzer.Result();
+        ng.message = "木材が見つかりません";
+        for (int i = 0; i < 3; i++) j.offerFrame(ng, n3 + 200 + i, n3 + 200 + i);
+        d = plc.readWords(0xA8, 2100, 9);
+        check(d[0] == 3 && d[1] == 2, "木材なし→NG 完了" + d[0] + " 結果" + d[1]);
+        // ハートビート（ログに出さない書込み）
+        j.tickHeartbeat();
+        j.tickHeartbeat();
+        d = plc.readWords(0xA8, 2100, 9);
+        check(d[7] == 2 && writes[1] == 2, "ハートビート " + d[7]);
+    }
+
+    /** スマホがPLCの要求デバイスを読んだことにする */
+    static void sync(DeviceMemory plc, DeviceMemory mem) {
+        mem.writeWords(0xA8, 2000, plc.readWords(0xA8, 2000, 1));
     }
 
     static AngleAnalyzer.Params cp() {

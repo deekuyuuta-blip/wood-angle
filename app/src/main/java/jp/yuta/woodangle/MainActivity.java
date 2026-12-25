@@ -32,7 +32,7 @@ import java.util.Locale;
  * 通信はSLMPモニタと同じく、スマホが「SLMP対応機器」として待ち受け、
  * R04CPUのシンプルCPU通信で要求の書込み・結果の読出しをしてもらう。
  */
-public class MainActivity extends Activity implements CameraSource.Callback, Judge.Listener {
+public class MainActivity extends Activity implements CameraSource.Callback, Judge.Listener, PlcLink.Listener {
 
     private static final int COLOR_OK = 0xFF2E7D32;
     private static final int COLOR_NG = 0xFFC62828;
@@ -40,6 +40,8 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
     private static final int COLOR_WARN = 0xFFE65100;
     private static final int REQ_CAMERA = 1, REQ_SETTINGS = 2;
     private static final ArrayDeque<String> history = new ArrayDeque<>();
+    /** 停止した後もログを見られるように、最後の通信を覚えておく */
+    private static Link lastLink;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private Prefs prefs;
@@ -49,7 +51,7 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
     private volatile long lastShown;
     private boolean torchOn;
     private String cameraError;
-    private boolean askedPermission, resumed;
+    private boolean askedPermission, resumed, askNotification;
     private final Runnable retryCamera = this::openCamera;
 
     private FrameView frameView;
@@ -71,6 +73,12 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prefs = new Prefs(this);
+        PlcLink.init(this);
+        // 通信中の通知（常駐サービス）を出すため
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            askNotification = true;
+        }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
@@ -109,8 +117,8 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
         side.addView(liveText);
 
         LinearLayout r1 = row();
-        startBtn = btn(r1, "待受開始", v -> {
-            if (Core.isRunning()) stopServer();
+        startBtn = btn(r1, "通信開始", v -> {
+            if (PlcLink.isRunning()) stopServer();
             else startServer();
         });
         btn(r1, "テスト判別", v -> {
@@ -160,9 +168,10 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
         updateTorchBtn();
         applySettings();
         Core.judge.setListener(this);
+        PlcLink.addListener(this);
         Judge.Outcome last = Core.judge.lastOutcome();
         if (last != null) showOutcome(last);
-        if (savedInstanceState == null && prefs.autoStart() && !Core.isRunning()) startServer();
+        if (savedInstanceState == null && prefs.autoStart() && !PlcLink.isRunning() && NetUtil.isIpv4(prefs.plcIp())) startServer();
     }
 
     @Override
@@ -170,11 +179,14 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
         super.onResume();
         resumed = true;
         main.post(refresh);
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            openCamera();
-        } else if (!askedPermission) {
+        boolean cam = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        if (cam) openCamera();
+        if (!askedPermission && (!cam || askNotification)) {
             askedPermission = true;
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            List<String> ask = new ArrayList<>();
+            if (!cam) ask.add(Manifest.permission.CAMERA);
+            if (askNotification) ask.add(Manifest.permission.POST_NOTIFICATIONS);
+            requestPermissions(ask.toArray(new String[0]), REQ_CAMERA);
         }
     }
 
@@ -192,12 +204,15 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
     protected void onDestroy() {
         super.onDestroy();
         Core.judge.setListener(null);
+        PlcLink.removeListener(this);
+        // アプリを閉じたら（戻るボタンで終了）通信も止める
+        if (isFinishing()) PlcLink.stop();
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         if (requestCode != REQ_CAMERA) return;
-        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             openCamera();
         } else {
             cameraError = "カメラの使用が許可されていません（スマホの設定→アプリ→権限）";
@@ -210,15 +225,13 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_SETTINGS && resultCode == RESULT_OK) {
             applySettings();
-            final int port = prefs.port();
-            final String ip = prefs.plcIp();
-            new Thread(() -> {
-                try {
-                    Core.restartIfChanged(port, ip);
-                } catch (Exception e) {
-                    main.post(() -> Toast.makeText(this, "待受を開き直せません: " + e.getMessage(), Toast.LENGTH_LONG).show());
-                }
-            }, "slmp-restart").start();
+            // 通信中に設定が変わったら、通信をやり直す
+            if (PlcLink.isRunning()) {
+                Link before = PlcLink.server();
+                PlcLink.restartIfChanged(prefs.plcPort(), prefs.plcIp());
+                if (PlcLink.server() != before) Toast.makeText(this, "新しい設定で通信をやり直します", Toast.LENGTH_SHORT).show();
+            }
+            updateStatus();
         }
     }
 
@@ -239,11 +252,12 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
 
     private void applySettings() {
         params = prefs.analyzerParams();
-        Core.judge.setConfig(prefs.judgeConfig());
+        Core.applyConfig(prefs.judgeConfig());
         frameView.setOffset(prefs.offset());
-        ipText.setText("このスマホのIP: " + NetUtil.phoneIps()
-                + "\n要求 " + prefs.requestDevice() + "（PLC→スマホ）"
-                + "\n結果 " + prefs.resultDevice() + "〜" + lastDevice(prefs.resultDevice()) + "（スマホ→PLC）"
+        ipText.setText("PLC " + (prefs.plcIp().isEmpty() ? "（未設定）" : prefs.plcIp()) + ":" + prefs.plcPort()
+                + "（" + (prefs.plcUdp() ? "UDP" : "TCP") + "）／このスマホ " + NetUtil.phoneIps()
+                + "\n要求 PLCの" + prefs.requestDevice() + "を" + prefs.pollMs() + "msごとに読む"
+                + "\n結果 PLCの" + prefs.resultDevice() + "〜" + lastDevice(prefs.resultDevice()) + "へ書込む"
                 + "\n" + modeName(prefs.mode()) + "・平均" + prefs.average() + "枚");
     }
 
@@ -369,55 +383,60 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
     // ------------------------------------------------------------ 通信
 
     private void startServer() {
-        final int port = prefs.port();
-        final String ip = prefs.plcIp();
-        startBtn.setEnabled(false);
-        new Thread(() -> {
-            String err = null;
-            try {
-                Core.start(port, ip);
-            } catch (Exception e) {
-                err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            }
-            final String error = err;
-            main.post(() -> {
-                startBtn.setEnabled(true);
-                if (error != null) {
-                    Toast.makeText(this, "待受を開始できません（ポート " + port + "）: " + error, Toast.LENGTH_LONG).show();
-                }
-                updateStatus();
-            });
-        }, "slmp-start").start();
+        if (!NetUtil.isIpv4(prefs.plcIp())) {
+            Toast.makeText(this, "⚙ 設定でPLCのIPアドレスを入れてください", Toast.LENGTH_LONG).show();
+            return;
+        }
+        PlcLink.startWithPassword(this, prefs.plcPort(), prefs.plcIp());
+        updateStatus();
     }
 
     private void stopServer() {
         new AlertDialog.Builder(this)
-                .setMessage("待受を停止しますか？\nPLCの撮影要求に応えられなくなります。")
+                .setMessage("通信を停止しますか？\nPLCの撮影要求に応えられなくなります。")
                 .setPositiveButton("停止", (d, w) -> {
-                    Core.stop();
+                    lastLink = PlcLink.server();
+                    PlcLink.stop();
                     updateStatus();
                 })
                 .setNegativeButton("キャンセル", null)
                 .show();
     }
 
+    @Override
+    public void onServerStateChanged(String error) {
+        if (error != null) {
+            Toast.makeText(this, error, Toast.LENGTH_LONG).show();
+            addHistory("通信: " + error);
+        }
+        if (PlcLink.server() != null) lastLink = PlcLink.server();
+        updateStatus();
+    }
+
     private void updateStatus() {
-        SlmpServer s = Core.server();
-        startBtn.setText(s != null ? "待受停止" : "待受開始");
+        Link s = PlcLink.server();
+        startBtn.setEnabled(!PlcLink.isStarting());
+        startBtn.setText(s != null ? "通信停止" : "通信開始");
         String st;
         int color;
         if (s == null) {
-            st = "停止中（PLCと通信しません）";
+            st = PlcLink.isStarting() ? "通信を開始しています…" : "停止中（PLCと通信しません）";
             color = COLOR_GRAY;
-        } else if (Core.isFresh(3000)) {
-            st = "PLC通信中  要求 " + Core.judge.requestValue();
-            color = COLOR_OK;
-        } else if (s.clientCount() > 0) {
-            st = "PLC接続あり・要求なし";
-            color = COLOR_WARN;
         } else {
-            st = "待受中（ポート " + prefs.port() + "）PLCからの接続待ち";
-            color = COLOR_WARN;
+            long last = s.lastRequestMillis;
+            long age = System.currentTimeMillis() - last;
+            List<String> peers = s.clientIps();
+            String who = peers.isEmpty() ? "PLC " + prefs.plcIp() : "PLC " + android.text.TextUtils.join(", ", peers);
+            if (last == 0) {
+                st = s.waitingText() + "（" + who + "）";
+                color = COLOR_WARN;
+            } else if (age > 3000) {
+                st = "PLCから応答なし " + (age / 1000) + "秒（" + who + "）";
+                color = COLOR_NG;
+            } else {
+                st = "通信中  " + who + "\n要求 " + Core.judge.requestValue() + " ／ 読出 " + s.requestCount.get() + "回";
+                color = COLOR_OK;
+            }
         }
         int pend = Core.judge.pending();
         if (pend > 0) st += "\n判別中…（要求 " + pend + "）";
@@ -446,7 +465,7 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
             List<String> h = new ArrayList<>(history);
             for (int i = h.size() - 1; i >= 0; i--) lines.add(h.get(i));
         }
-        SlmpServer s = Core.server();
+        Link s = PlcLink.server() != null ? PlcLink.server() : lastLink;
         if (s != null) {
             lines.add("");
             lines.add("■ 通信");
