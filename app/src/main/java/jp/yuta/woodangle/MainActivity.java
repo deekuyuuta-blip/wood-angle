@@ -56,7 +56,7 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
 
     private FrameView frameView;
     private TextView angleText, resultText, liveText, statusText, ipText;
-    private Button startBtn, roiBtn, torchBtn;
+    private Button startBtn, roiBtn, torchBtn, updateBtn;
 
     private final Runnable refresh = new Runnable() {
         @Override
@@ -147,6 +147,16 @@ public class MainActivity extends Activity implements CameraSource.Callback, Jud
         btn(r3, "⚙ 設定", v -> startActivityForResult(new Intent(this, SettingsActivity.class), REQ_SETTINGS));
         btn(r3, "ログ", v -> showLog());
         side.addView(r3);
+
+        // アプリの更新（SLMPモニタと同じ：GitHubの最新版を調べ、ブラウザでダウンロード）
+        LinearLayout r4 = row();
+        updateBtn = btn(r4, "アプリの更新", v -> Updater.check(this));
+        side.addView(r4);
+        // 新しい版があるかだけ、こっそり調べてボタンに出す
+        Updater.peek(this, name -> {
+            updateBtn.setText("⬆ 更新あり " + name);
+            updateBtn.setTextColor(0xFFE65100);
+        });
 
         statusText = new TextView(this);
         statusText.setTextSize(13);
